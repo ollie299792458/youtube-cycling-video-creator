@@ -1,0 +1,62 @@
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+
+# Virtual environments
+.venv/
+env/
+venv/
+ENV/
+
+# Configuration and secrets
+.env
+.env.*
+!.env.example
+*.secret
+*.secrets.json
+config.yaml
+config.local.yaml
+client_secrets.json
+youtube_token.json
+
+# Application output, state, and caches
+output/
+tmp/
+temp/
+*.log
+youtube_upload_state.json
+video_review_state.json
+*_metadata.json
+*_youtube_details.txt
+batch_summary.json
+.review_cache/
+
+# React review web app
+web/node_modules/
+web/dist/
+
+# Media files
+*.mp4
+*.mov
+*.mkv
+*.avi
+*.pdf
+!tests/fixtures/*.pdf

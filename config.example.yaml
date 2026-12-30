@@ -1,0 +1,64 @@
+# Paths configuration
+paths:
+  reports_dir: "/path/to/police/reports"   # Folder containing police report PDFs
+  videos_dir: "/path/to/raw/videos"       # Folder containing trimmed 2-4 minute clip files
+  output_dir: "./output"                  # Destination folder for completed videos and metadata
+
+# Gemini model settings
+gemini:
+  model: "gemini-3.8-flash"
+
+# Video editing defaults
+video:
+  teaser_before_seconds: 5.0     # Seconds before the incident to include in teaser
+  teaser_after_seconds: 5.0      # Seconds after the incident to include in teaser
+  screen_duration_seconds: 4.0   # How long each explanation card stays on screen
+  slow_mo_enabled: true          # Include a brief slow-mo replay after explanation cards
+  slow_mo_before_seconds: 1.5    # Source seconds before incident for slow-mo
+  slow_mo_after_seconds: 2.0     # Source seconds after incident for slow-mo
+  slow_mo_speed: 0.5             # Playback speed multiplier (0.5 = half speed)
+  card_background_color: "#1e293b"
+  card_text_color: "#FFFFFF"
+  # card_font_path: ""           # Optional path to a custom .ttf/.otf font file
+  review_text: false             # Prompt to approve/edit slide text before rendering
+
+# Optional channel prompt & copywriting customization (can also be set in .env)
+# channel:
+#   region: ""                   # Optional region hint, e.g. "UK"
+#   tone: "sharp, direct, factual cycling-safety style"
+#   traffic_rules: "applicable road-safety rules (e.g. safe passing clearance, no handheld phone use)"
+#   style_examples: []           # List of short slide examples matching your channel voice
+#   extra_instructions: ""       # Any additional copywriting guidance
+
+# YouTube automated upload & scheduling settings
+youtube:
+  client_secrets_file: "client_secrets.json"   # Downloaded from Google Cloud Console
+  token_file: "youtube_token.json"             # Cached OAuth refresh token (gitignored)
+  state_file: "./output/youtube_upload_state.json"  # Or a cloud-synced folder (e.g. Google Drive, Dropbox, OneDrive)
+  timezone: "UTC"                              # Local schedule timezone, e.g. Europe/London, America/New_York
+  schedule_days: ["daily"]                     # ["daily"] or subset e.g. ["mon", "wed", "fri"]
+  publish_interval_days: 2                     # Days between scheduled uploads (2 = every other day)
+  publish_time: "18:00"                        # Local publish time (HH:MM)
+  min_lead_hours: 2                            # Never schedule sooner than N hours from now
+  max_uploads_per_run: 5                       # 5 * 1,650 units = 8,250/10,000 daily quota
+  category_id: "2"                             # 2 = Autos & Vehicles (or 17 = Sports)
+  default_tags: ["cycling", "dashcam", "roadsafety"]
+  made_for_kids: false
+  description_footer: ""                       # Optional boilerplate appended to descriptions
+  upload_thumbnail: true                       # Auto-extract incident frame if no custom thumbnail
+  thumbnail_offset_seconds: 0.0                # Offset from incident_timestamp for frame grab
+
+# Unreported video inference settings (videos without a police report PDF)
+inference:
+  confidence_threshold: 0.80                   # Auto-render if >= threshold; otherwise queue for review
+  require_review_if_no_plate: true             # Require human review if motor-vehicle plate is unreadable
+  always_review_unreported: false              # Set true to review all unreported clips in the web app
+  include_audio: true                          # Preserve low-bitrate audio in Gemini analysis proxy
+  high_res_plate_pass: true                    # Inspect full-res frames around peak to verify plate
+  proxy_fps: 2                                 # Frame rate for whole-clip Gemini analysis proxy
+
+# Local React review web app & cloud-synced backup state
+review:
+  host: "127.0.0.1"
+  port: 8765
+  # state_file: "./output/video_review_state.json"  # Defaults to same directory as youtube.state_file

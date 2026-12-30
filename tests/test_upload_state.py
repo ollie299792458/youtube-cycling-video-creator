@@ -1,0 +1,37 @@
+import tempfile
+import unittest
+from pathlib import Path
+
+from cycling_video_creator.upload_state import (
+    get_occupied_publish_times,
+    is_uploaded,
+    load_upload_state,
+    seed_upload,
+)
+
+
+class TestUploadState(unittest.TestCase):
+    def test_seed_and_load_atomic(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "Backups" / "youtube_upload_state.json"
+            self.assertEqual(load_upload_state(state_file), {})
+
+            entry = seed_upload(
+                state_file=state_file,
+                report_ref="966-00001-25-0101-VE",
+                published_at="2026-12-02T18:00:00Z",
+                video_id="abc123",
+                title="Test Video",
+            )
+            self.assertTrue(entry["seeded"])
+            self.assertEqual(entry["publish_at"], "2026-12-02T18:00:00Z")
+            self.assertEqual(entry["studio_editor_url"], "https://studio.youtube.com/video/abc123/editor")
+
+            loaded = load_upload_state(state_file)
+            self.assertTrue(is_uploaded(loaded, "966-00001-25-0101-VE"))
+            self.assertFalse(is_uploaded(loaded, "966-00099-25-0101-VE"))
+            self.assertEqual(get_occupied_publish_times(loaded), ["2026-12-02T18:00:00Z"])
+
+
+if __name__ == "__main__":
+    unittest.main()
