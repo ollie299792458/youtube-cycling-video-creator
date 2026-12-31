@@ -66,6 +66,15 @@ def is_uploaded(state: Dict[str, Dict[str, Any]], report_ref: str) -> bool:
     return isinstance(entry, dict) and entry.get("status") == "uploaded"
 
 
+def is_short_uploaded(state: Dict[str, Dict[str, Any]], report_ref: str) -> bool:
+    """Return True if the YouTube Short for report_ref has already been uploaded."""
+    entry = state.get(report_ref)
+    if not isinstance(entry, dict):
+        return False
+    short_entry = entry.get("short")
+    return isinstance(short_entry, dict) and short_entry.get("status") == "uploaded"
+
+
 def get_occupied_publish_times(state: Dict[str, Dict[str, Any]]) -> List[str]:
     """Return all recorded non-empty publish_at timestamps from the upload state."""
     slots: List[str] = []
@@ -113,8 +122,42 @@ def record_upload(
         "end_screen_applied": end_screen_applied,
         "seeded": seeded,
     }
+    existing = state.get(report_ref)
+    if isinstance(existing, dict) and isinstance(existing.get("short"), dict):
+        entry["short"] = existing["short"]
     state[report_ref] = entry
     return entry
+
+
+def record_short_upload(
+    state: Dict[str, Dict[str, Any]],
+    report_ref: str,
+    video_id: Optional[str],
+    title: str,
+    publish_at: Optional[str],
+    thumbnail_uploaded: bool = False,
+    uploaded_at: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Insert or update the nested YouTube Short record under state[report_ref]['short']."""
+    now_iso = uploaded_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    normalized_publish = _normalize_utc_iso(publish_at) if publish_at else None
+
+    short_entry: Dict[str, Any] = {
+        "video_id": video_id,
+        "title": title,
+        "publish_at": normalized_publish,
+        "uploaded_at": _normalize_utc_iso(now_iso),
+        "youtube_url": f"https://youtube.com/shorts/{video_id}" if video_id else None,
+        "studio_editor_url": build_studio_editor_url(video_id),
+        "status": "uploaded",
+        "thumbnail_uploaded": thumbnail_uploaded,
+    }
+    parent = state.get(report_ref)
+    if not isinstance(parent, dict):
+        parent = {"report_ref": report_ref}
+        state[report_ref] = parent
+    parent["short"] = short_entry
+    return short_entry
 
 
 def seed_upload(

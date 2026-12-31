@@ -62,3 +62,17 @@ review:
   host: "127.0.0.1"
   port: 8765
   # state_file: "./output/video_review_state.json"  # Defaults to same directory as youtube.state_file
+
+# YouTube Shorts settings (9:16 letterboxed clip rendered alongside each regular video)
+# Note: uploading both a regular video and a Short costs ~3,250 units/incident vs 10,000 daily quota (~3 pairs/day).
+shorts:
+  enabled: true
+  width: 1080
+  height: 1920
+  max_duration_seconds: 59.0
+  include_slow_mo: true
+  publish_offset_days: 1                       # Schedule Short N days after its regular video (fills off-days)
+  upload_thumbnail: false                      # Shorts normally use auto-selected frame; set true to upload custom thumbnail
+  hashtags: ["#shorts", "#cycling"]
+  cta_text: "Click to my channel to see full video"  # Small pill above Shorts bottom UI (empty string disables)
+  cta_bg_color: "#CC0000"

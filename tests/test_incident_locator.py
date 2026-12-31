@@ -155,6 +155,92 @@ class TestIncidentLocator(unittest.TestCase):
         self.assertLess(t_start, 58.0)
         self.assertGreaterEqual(t_end, 61.0)
 
+    def test_verification_rejection_triggers_retry_and_prompt_includes_description(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            src_video = work / "source.mp4"
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-t", "10",
+                    "-f", "lavfi",
+                    "-i", "testsrc=size=640x360:rate=15",
+                    "-c:v", "libx264",
+                    "-pix_fmt", "yuv420p",
+                    str(src_video),
+                ],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            report = IncidentReportData(
+                report_reference="966-VERIFY",
+                vehicle_registration="XY34 ZZZ",
+                vehicle_details="White Luton Box Van",
+                explanation_screens=[ExplanationScreen(heading="", body_text="Moped jumped red light.")],
+                suggested_youtube_description="Rides straight through a red light after the cyclist has already stopped.",
+            )
+
+            pass1_wrong = MagicMock()
+            pass1_wrong.output_text = json.dumps({
+                "found": True,
+                "incident_start_seconds": 6.0,
+                "incident_peak_seconds": 7.0,
+                "incident_end_seconds": 8.0,
+                "thumbnail_seconds": 7.0,
+                "reason": "Oncoming moped crossing junction",
+            })
+            verify_reject = MagicMock()
+            verify_reject.output_text = json.dumps({
+                "verified": False,
+                "mismatch_reason": "That vehicle is travelling the opposite direction on a green light.",
+            })
+            pass1_fixed = MagicMock()
+            pass1_fixed.output_text = json.dumps({
+                "found": True,
+                "incident_start_seconds": 1.0,
+                "incident_peak_seconds": 2.5,
+                "incident_end_seconds": 4.0,
+                "thumbnail_seconds": 3.0,
+                "reason": "Same-direction vehicle crosses red stop line",
+            })
+            verify_ok = MagicMock()
+            verify_ok.output_text = json.dumps({
+                "verified": True,
+                "mismatch_reason": "",
+            })
+
+            fake_client = MagicMock()
+            fake_client.interactions.create.side_effect = [
+                pass1_wrong,
+                verify_reject,
+                pass1_fixed,
+                verify_ok,
+            ]
+            with patch("google.genai.Client", return_value=fake_client):
+                located = locate_incident(
+                    src_video,
+                    duration=10.0,
+                    report_data=report,
+                    model="gemini-3.8-flash",
+                    api_key="fake-key",
+                )
+
+            self.assertIsNotNone(located)
+            self.assertEqual(located.incident_timestamp, 2.5)
+            self.assertEqual(located.thumbnail_timestamp, 3.0)
+            self.assertTrue(located.verified)
+            self.assertEqual(fake_client.interactions.create.call_count, 4)
+
+            first_prompt = fake_client.interactions.create.call_args_list[0].kwargs["input"][0]["text"]
+            self.assertIn("after the cyclist has already stopped", first_prompt)
+            self.assertIn("RED-LIGHT JUMPS", first_prompt)
+            self.assertIn("Luton box van", first_prompt)
+
+            retry_prompt = fake_client.interactions.create.call_args_list[2].kwargs["input"][0]["text"]
+            self.assertIn("PREVIOUS CANDIDATE REJECTED", retry_prompt)
+            self.assertIn("opposite direction", retry_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

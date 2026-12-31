@@ -317,3 +317,76 @@ def assemble_video(
 
     run_command(cmd)
     return output_path
+
+
+def assemble_short_video(
+    backdrop_image: Path,
+    teaser_clip: Path,
+    output_path: Path,
+    props: VideoProperties,
+    slow_mo_clip: Optional[Path] = None,
+    width: int = 1080,
+    height: int = 1920,
+    video_y: int = 600,
+    video_height: int = 608,
+    bg_color: str = "#1e293b",
+    max_duration: float = 59.0,
+) -> Path:
+    """
+    Composite a 9:16 letterboxed YouTube Short onto backdrop_image using teaser_clip
+    and optional slow_mo_clip, capped at max_duration seconds.
+    """
+    safe_video_height = max(2, (int(video_height) // 2) * 2)
+    fg_clips = [teaser_clip] + ([slow_mo_clip] if slow_mo_clip else [])
+    n_fg = len(fg_clips)
+
+    cmd = ["ffmpeg", "-y", "-loop", "1", "-i", str(backdrop_image)]
+    for clip in fg_clips:
+        cmd.extend(["-i", str(clip)])
+
+    filter_parts: List[str] = [
+        f"[0:v]scale={width}:{height},setsar=1,fps={props.fps:.2f},format=yuv420p[bg]"
+    ]
+    concat_inputs = ""
+    for idx in range(1, n_fg + 1):
+        filter_parts.append(
+            f"[{idx}:v]scale={width}:{safe_video_height}:force_original_aspect_ratio=decrease,"
+            f"pad={width}:{safe_video_height}:(ow-iw)/2:(oh-ih)/2:color={bg_color},"
+            f"setsar=1,fps={props.fps:.2f},format=yuv420p[v{idx}]"
+        )
+        filter_parts.append(
+            f"[{idx}:a]aformat=sample_rates={props.audio_sample_rate}:channel_layouts=stereo[a{idx}]"
+        )
+        concat_inputs += f"[v{idx}][a{idx}]"
+
+    if n_fg > 1:
+        filter_parts.append(f"{concat_inputs}concat=n={n_fg}:v=1:a=1[fgv][outa]")
+        fg_label = "fgv"
+        a_label = "outa"
+    else:
+        fg_label = "v1"
+        a_label = "a1"
+
+    filter_parts.append(
+        f"[bg][{fg_label}]overlay=0:{int(video_y)}:shortest=1,format=yuv420p[outv]"
+    )
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    cmd.extend([
+        "-filter_complex", ";".join(filter_parts),
+        "-map", "[outv]",
+        "-map", f"[{a_label}]",
+    ])
+    if max_duration and max_duration > 0:
+        cmd.extend(["-t", f"{max_duration:.3f}"])
+    cmd.extend([
+        "-c:v", "libx264",
+        "-preset", "medium",
+        "-crf", "18",
+        "-c:a", "aac",
+        "-b:a", "192k",
+        str(output_path),
+    ])
+
+    run_command(cmd)
+    return output_path

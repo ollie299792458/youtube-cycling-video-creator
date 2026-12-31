@@ -7,11 +7,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
-from cycling_video_creator.config import AppConfig, YouTubeSettings
+from cycling_video_creator.config import AppConfig, ShortsSettings, YouTubeSettings
 from cycling_video_creator.upload_cli import main as upload_cli_main
-from cycling_video_creator.upload_state import load_upload_state, seed_upload
+from cycling_video_creator.upload_state import is_short_uploaded, load_upload_state, seed_upload
 from cycling_video_creator.youtube_uploader import (
+    compute_short_publish_at,
     discover_upload_queue,
+    format_short_description,
     format_youtube_title,
     upload_queued_videos,
 )
@@ -398,6 +400,114 @@ class TestYouTubeUploader(unittest.TestCase):
         self.assertEqual(summary["uploaded"], 1)
         # 128.0 - 114.0 = 14.0s inside dynamic teaser
         self.assertAlmostEqual(captured_seek["seek"], 14.0, places=2)
+
+    def test_compute_short_publish_at_preserves_local_time_across_dst(self):
+        # 2026-03-28 is GMT (18:00Z); 2026-03-29 is BST (18:00 local = 17:00Z)
+        self.assertEqual(
+            compute_short_publish_at("2026-03-28T18:00:00Z", "Europe/London", offset_days=1),
+            "2026-03-29T17:00:00Z",
+        )
+        self.assertEqual(
+            compute_short_publish_at("2026-12-04T18:00:00Z", "Europe/London", offset_days=1),
+            "2026-12-05T18:00:00Z",
+        )
+
+    def test_format_short_description_includes_full_video_link_and_hashtags(self):
+        desc = format_short_description(
+            raw_desc="Close pass on High Street.",
+            incident_dt=datetime(2026, 6, 10, 9, 0, tzinfo=timezone.utc),
+            vehicle_registration="AB12 CDE",
+            regular_video_id="reg123",
+            hashtags=["#shorts", "cycling"],
+        )
+        self.assertIn("Full video: https://youtu.be/reg123", desc)
+        self.assertIn("Recorded in June 2026.", desc)
+        self.assertIn("#shorts #cycling", desc)
+
+    def test_dual_upload_staggered_schedule_and_force_deletes_old_short(self):
+        self._add_rendered_video("REF-S", "01/09/2026 09:00", "Wrong Way Van")
+        (self.output_dir / "REF-S_short.mp4").write_bytes(b"fake-short-mp4")
+
+        seed_upload(
+            state_file=self.state_file,
+            report_ref="REF-PREV",
+            published_at="2026-12-02T18:00:00Z",
+        )
+        cfg = AppConfig(
+            output_dir=self.output_dir,
+            youtube=YouTubeSettings(state_file=self.state_file, upload_thumbnail=False),
+            shorts=ShortsSettings(enabled=True, publish_offset_days=1),
+        )
+        now = datetime(2026, 12, 2, 19, 0, tzinfo=timezone.utc)
+
+        dry = upload_queued_videos(cfg=cfg, dry_run=True, now=now)
+        self.assertEqual(dry["items"][0]["publish_at"], "2026-12-04T18:00:00Z")
+        self.assertEqual(dry["items"][0]["short_publish_at"], "2026-12-05T18:00:00Z")
+
+        fake_req1 = MagicMock()
+        fake_req1.next_chunk.return_value = (None, {"id": "reg_id_1"})
+        fake_req2 = MagicMock()
+        fake_req2.next_chunk.return_value = (None, {"id": "short_id_1"})
+        fake_service = MagicMock()
+        fake_service.videos.return_value.insert.side_effect = [fake_req1, fake_req2]
+
+        with patch.dict(sys.modules, _make_fake_googleapiclient()):
+            summary = upload_queued_videos(cfg=cfg, service=fake_service, now=now)
+
+        self.assertEqual(summary["uploaded"], 1)
+        self.assertEqual(summary["shorts_uploaded"], 1)
+        self.assertEqual(fake_service.videos.return_value.insert.call_count, 2)
+        short_body = fake_service.videos.return_value.insert.call_args_list[1].kwargs["body"]
+        self.assertEqual(short_body["status"]["publishAt"], "2026-12-05T18:00:00Z")
+        self.assertIn("Full video: https://youtu.be/reg_id_1", short_body["snippet"]["description"])
+        self.assertIn("shorts", short_body["snippet"]["tags"])
+
+        state = load_upload_state(self.state_file)
+        self.assertTrue(is_short_uploaded(state, "REF-S"))
+        self.assertEqual(state["REF-S"]["short"]["youtube_url"], "https://youtube.com/shorts/short_id_1")
+        meta = json.loads((self.output_dir / "REF-S_metadata.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["youtube_short"]["video_id"], "short_id_1")
+
+        # Force re-upload with shorts_only deletes superseded Short ID
+        fake_req3 = MagicMock()
+        fake_req3.next_chunk.return_value = (None, {"id": "short_id_2"})
+        fake_service.videos.return_value.insert.side_effect = [fake_req3]
+        with patch.dict(sys.modules, _make_fake_googleapiclient()):
+            res_force = upload_queued_videos(
+                cfg=cfg,
+                service=fake_service,
+                only_ref="REF-S",
+                shorts_only=True,
+                force=True,
+                publish_now=True,
+            )
+        self.assertEqual(res_force["shorts_uploaded"], 1)
+        fake_service.videos.return_value.delete.assert_called_once_with(id="short_id_1")
+
+    def test_no_shorts_flag_skips_short_upload(self):
+        self._add_rendered_video("REF-NS", "01/09/2026 09:00", "Regular Only")
+        (self.output_dir / "REF-NS_short.mp4").write_bytes(b"fake-short-mp4")
+
+        fake_req = MagicMock()
+        fake_req.next_chunk.return_value = (None, {"id": "reg_only"})
+        fake_service = MagicMock()
+        fake_service.videos.return_value.insert.return_value = fake_req
+
+        cfg = AppConfig(
+            output_dir=self.output_dir,
+            youtube=YouTubeSettings(state_file=self.state_file, upload_thumbnail=False),
+            shorts=ShortsSettings(enabled=True),
+        )
+        with patch.dict(sys.modules, _make_fake_googleapiclient()):
+            summary = upload_queued_videos(
+                cfg=cfg,
+                service=fake_service,
+                upload_shorts=False,
+                draft_only=True,
+            )
+        self.assertEqual(summary["uploaded"], 1)
+        self.assertEqual(summary["shorts_uploaded"], 0)
+        self.assertEqual(fake_service.videos.return_value.insert.call_count, 1)
 
 
 if __name__ == "__main__":

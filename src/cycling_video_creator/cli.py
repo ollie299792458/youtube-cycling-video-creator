@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional
 
-from .card_renderer import render_explanation_cards
+from .card_renderer import render_explanation_cards, render_short_backdrop
 from .config import AppConfig, load_config
 from .incident_locator import locate_incident
 from .models import ExplanationScreen, IncidentReportData, VideoInferenceMeta
@@ -21,6 +21,7 @@ from .review_state import atomic_write_json, upsert_review_record
 from .video_analyzer import analyze_unreported_video, extract_video_incident_date, generate_copy_from_notes
 from .video_editor import (
     VideoProperties,
+    assemble_short_video,
     assemble_video,
     compute_full_clip_bounds,
     create_card_clip,
@@ -283,6 +284,41 @@ def render_video_pipeline(
             full_clip_duration=full_clip_duration,
         )
 
+        if cfg.shorts.enabled:
+            short_backdrop_path = tmp_dir / "short_backdrop.png"
+            _, short_layout = render_short_backdrop(
+                screens=report_data.explanation_screens,
+                output_path=short_backdrop_path,
+                width=cfg.shorts.width,
+                height=cfg.shorts.height,
+                bg_color=cfg.video.card_background_color,
+                text_color=cfg.video.card_text_color,
+                font_path=cfg.video.card_font_path,
+                cta_text=cfg.shorts.cta_text,
+                cta_bg_color=cfg.shorts.cta_bg_color,
+            )
+            short_output_path = cfg.output_dir / f"{ref}_short.mp4"
+            short_slow_mo = slow_mo_clip_path if cfg.shorts.include_slow_mo else None
+            logger.info(
+                "Assembling YouTube Short (%dx%d) into %s...",
+                cfg.shorts.width,
+                cfg.shorts.height,
+                short_output_path,
+            )
+            assemble_short_video(
+                backdrop_image=short_backdrop_path,
+                teaser_clip=teaser_clip_path,
+                output_path=short_output_path,
+                props=props,
+                slow_mo_clip=short_slow_mo,
+                width=short_layout.width,
+                height=short_layout.height,
+                video_y=short_layout.video_y,
+                video_height=short_layout.video_height,
+                bg_color=cfg.video.card_background_color,
+                max_duration=cfg.shorts.max_duration_seconds,
+            )
+
     return output_video_path
 
 
@@ -347,6 +383,11 @@ def main(argv=None) -> int:
         "--no-slow-mo",
         action="store_true",
         help="Disable the brief slow-motion replay after the explanation screens.",
+    )
+    parser.add_argument(
+        "--no-short",
+        action="store_true",
+        help="Skip rendering the 9:16 YouTube Short (<ref>_short.mp4).",
     )
     parser.add_argument(
         "--max-full-clip-seconds",
@@ -473,6 +514,8 @@ def main(argv=None) -> int:
         cfg.video.screen_duration_seconds = args.screen_duration
     if args.no_slow_mo:
         cfg.video.slow_mo_enabled = False
+    if args.no_short:
+        cfg.shorts.enabled = False
     if args.max_full_clip_seconds is not None:
         cfg.video.max_full_clip_seconds = args.max_full_clip_seconds
     if args.confidence_threshold is not None:
@@ -623,6 +666,8 @@ def main(argv=None) -> int:
                 upload_argv.append("--draft-only")
             if args.no_thumbnail:
                 upload_argv.append("--no-thumbnail")
+            if args.no_short:
+                upload_argv.append("--no-shorts")
             if args.delete_mp4_after_upload:
                 upload_argv.append("--delete-mp4-after-upload")
             if args.force_upload:
@@ -868,6 +913,8 @@ def main(argv=None) -> int:
             upload_argv.append("--draft-only")
         if args.no_thumbnail:
             upload_argv.append("--no-thumbnail")
+        if args.no_short:
+            upload_argv.append("--no-shorts")
         if args.delete_mp4_after_upload:
             upload_argv.append("--delete-mp4-after-upload")
         if args.force_upload:

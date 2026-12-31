@@ -3,8 +3,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import threading
+import urllib.parse
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -12,6 +17,80 @@ YOUTUBE_UPLOAD_SCOPES: Sequence[str] = (
     "https://www.googleapis.com/auth/youtube.upload",
     "https://www.googleapis.com/auth/youtube.force-ssl",
 )
+
+
+def _run_threaded_local_server(flow: Any, open_browser: bool = False) -> Any:
+    """
+    Run a multi-threaded localhost OAuth callback server so idle browser preconnect
+    sockets never block the real authorization redirect (unlike single-threaded wsgiref).
+    """
+    captured: dict[str, Optional[str]] = {"path": None}
+    lock = threading.Lock()
+
+    class _OAuthCallbackHandler(BaseHTTPRequestHandler):
+        timeout = 10
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            parsed = urllib.parse.urlparse(self.path)
+            params = urllib.parse.parse_qs(parsed.query)
+            if "code" in params or "error" in params:
+                with lock:
+                    if captured["path"] is None:
+                        captured["path"] = self.path
+                body = (
+                    b"<html><body><h2>Authorization complete!</h2>"
+                    b"<p>You may close this window.</p></body></html>"
+                )
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                threading.Thread(target=self.server.shutdown, daemon=True).start()
+            else:
+                body = b"Waiting for OAuth callback."
+                self.send_response(404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _OAuthCallbackHandler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    flow.redirect_uri = f"http://localhost:{port}/"
+    auth_url, _ = flow.authorization_url(access_type="offline", prompt="consent")
+    logger.info("Please visit this URL to authorize this application: %s", auth_url)
+    print(f"Please visit this URL to authorize this application: {auth_url}", flush=True)
+    if open_browser:
+        webbrowser.open(auth_url)
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+
+    if not captured["path"]:
+        raise RuntimeError("No OAuth callback received.")
+
+    callback_url = f"http://localhost:{port}{captured['path']}"
+    prev_insecure = os.environ.get("OAUTHLIB_INSECURE_TRANSPORT")
+    os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = "1"
+    try:
+        flow.fetch_token(authorization_response=callback_url)
+    finally:
+        if prev_insecure is None:
+            os.environ.pop("OAUTHLIB_INSECURE_TRANSPORT", None)
+        else:
+            os.environ["OAUTHLIB_INSECURE_TRANSPORT"] = prev_insecure
+    return flow.credentials
 
 
 def get_credentials(
@@ -59,7 +138,7 @@ def get_credentials(
             str(client_secrets_file),
             scopes=list(YOUTUBE_UPLOAD_SCOPES),
         )
-        creds = flow.run_local_server(port=0, open_browser=open_browser)
+        creds = _run_threaded_local_server(flow, open_browser=open_browser)
 
     token_file.parent.mkdir(parents=True, exist_ok=True)
     token_file.write_text(creds.to_json(), encoding="utf-8")

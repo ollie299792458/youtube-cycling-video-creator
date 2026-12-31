@@ -112,6 +112,8 @@ def run_batch(
     draft_only: bool = False,
     no_thumbnail: bool = False,
     delete_mp4_after_upload: bool = False,
+    no_short: bool = False,
+    no_shorts: bool = False,
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """Run video creation across all matching police report PDFs in reports_dir."""
@@ -218,6 +220,8 @@ def run_batch(
             cmd_args.extend(["--teaser-after", str(teaser_after)])
         if screen_duration is not None:
             cmd_args.extend(["--screen-duration", str(screen_duration)])
+        if no_short:
+            cmd_args.append("--no-short")
         if verbose:
             cmd_args.append("--verbose")
 
@@ -289,6 +293,7 @@ def run_batch(
             max_uploads=max_uploads,
             draft_only=draft_only,
             upload_thumbnail=False if no_thumbnail else None,
+            upload_shorts=False if no_shorts else None,
             delete_mp4_after_upload=delete_mp4_after_upload,
             dry_run=dry_run,
         )
@@ -336,6 +341,8 @@ def run_unreported_batch(
     draft_only: bool = False,
     no_thumbnail: bool = False,
     delete_mp4_after_upload: bool = False,
+    no_short: bool = False,
+    no_shorts: bool = False,
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """Discover unreported videos in videos_dir, infer intent, auto-render high confidence, and queue uncertain ones."""
@@ -442,6 +449,8 @@ def run_unreported_batch(
             cmd_args.extend(["--teaser-after", str(teaser_after)])
         if screen_duration is not None:
             cmd_args.extend(["--screen-duration", str(screen_duration)])
+        if no_short:
+            cmd_args.append("--no-short")
         if verbose:
             cmd_args.append("--verbose")
 
@@ -506,6 +515,7 @@ def run_unreported_batch(
             max_uploads=max_uploads,
             draft_only=draft_only,
             upload_thumbnail=False if no_thumbnail else None,
+            upload_shorts=False if no_shorts else None,
             delete_mp4_after_upload=delete_mp4_after_upload,
             dry_run=dry_run or analyze_only,
         )
@@ -532,6 +542,8 @@ def run_render_approved_batch(
     draft_only: bool = False,
     no_thumbnail: bool = False,
     delete_mp4_after_upload: bool = False,
+    no_short: bool = False,
+    no_shorts: bool = False,
     verbose: bool = False,
 ) -> Dict[str, Any]:
     """Render all clips in output_dir marked review_status='approved' (or 'auto_approved') without a completed MP4."""
@@ -575,6 +587,8 @@ def run_render_approved_batch(
             cmd_args.extend(["--config", str(config_path)])
         if dry_run:
             cmd_args.append("--dry-run")
+        if no_short:
+            cmd_args.append("--no-short")
         if verbose:
             cmd_args.append("--verbose")
 
@@ -608,6 +622,7 @@ def run_render_approved_batch(
             max_uploads=max_uploads,
             draft_only=draft_only,
             upload_thumbnail=False if no_thumbnail else None,
+            upload_shorts=False if no_shorts else None,
             delete_mp4_after_upload=delete_mp4_after_upload,
             dry_run=dry_run,
         )
@@ -740,6 +755,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="Delete rendered <ref>_completed.mp4 from output_dir after successful upload.",
     )
     parser.add_argument(
+        "--no-short",
+        action="store_true",
+        help="Skip rendering 9:16 YouTube Shorts (<ref>_short.mp4).",
+    )
+    parser.add_argument(
+        "--no-shorts",
+        action="store_true",
+        help="Skip uploading 9:16 YouTube Shorts when --upload is set.",
+    )
+    parser.add_argument(
         "--unreported",
         action="store_true",
         help="Discover and process videos in videos_dir that have no matching police report PDF.",
@@ -798,6 +823,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 draft_only=args.draft_only,
                 no_thumbnail=args.no_thumbnail,
                 delete_mp4_after_upload=args.delete_mp4_after_upload,
+                no_short=args.no_short,
+                no_shorts=args.no_shorts,
                 verbose=args.verbose,
             )
         elif args.unreported:
@@ -824,6 +851,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 draft_only=args.draft_only,
                 no_thumbnail=args.no_thumbnail,
                 delete_mp4_after_upload=args.delete_mp4_after_upload,
+                no_short=args.no_short,
+                no_shorts=args.no_shorts,
                 verbose=args.verbose,
             )
         else:
@@ -851,6 +880,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             draft_only=args.draft_only,
             no_thumbnail=args.no_thumbnail,
             delete_mp4_after_upload=args.delete_mp4_after_upload,
+            no_short=args.no_short,
+            no_shorts=args.no_shorts,
             verbose=args.verbose,
         )
     except FileNotFoundError as exc:

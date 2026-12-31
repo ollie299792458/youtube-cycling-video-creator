@@ -87,6 +87,20 @@ class ReviewSettings:
 
 
 @dataclass
+class ShortsSettings:
+    enabled: bool = True
+    width: int = 1080
+    height: int = 1920
+    max_duration_seconds: float = 59.0
+    include_slow_mo: bool = True
+    publish_offset_days: int = 1
+    upload_thumbnail: bool = False
+    hashtags: List[str] = field(default_factory=lambda: ["#shorts", "#cycling"])
+    cta_text: str = "Click to my channel to see full video"
+    cta_bg_color: str = "#CC0000"
+
+
+@dataclass
 class AppConfig:
     reports_dir: Path = field(default_factory=lambda: Path("./reports"))
     videos_dir: Path = field(default_factory=lambda: Path("./videos"))
@@ -98,6 +112,7 @@ class AppConfig:
     youtube: YouTubeSettings = field(default_factory=YouTubeSettings)
     inference: InferenceSettings = field(default_factory=InferenceSettings)
     review: ReviewSettings = field(default_factory=ReviewSettings)
+    shorts: ShortsSettings = field(default_factory=ShortsSettings)
 
     def ensure_output_dir(self) -> Path:
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -146,6 +161,7 @@ def load_config(
     youtube_sec = config_data.get("youtube") or {}
     inference_sec = config_data.get("inference") or {}
     review_sec = config_data.get("review") or {}
+    shorts_sec = config_data.get("shorts") or {}
 
     # Priority: CLI arg > Environment var > YAML config > Default
     resolved_reports_dir = (
@@ -318,6 +334,25 @@ def load_config(
         state_file=Path(resolved_review_state_file).expanduser(),
     )
 
+    raw_hashtags = shorts_sec.get("hashtags", ["#shorts", "#cycling"])
+    if isinstance(raw_hashtags, str):
+        short_hashtags = [t.strip() for t in raw_hashtags.split(",") if t.strip()]
+    else:
+        short_hashtags = [str(t).strip() for t in raw_hashtags if str(t).strip()]
+
+    shorts_settings = ShortsSettings(
+        enabled=bool(shorts_sec.get("enabled", True)),
+        width=int(shorts_sec.get("width", 1080)),
+        height=int(shorts_sec.get("height", 1920)),
+        max_duration_seconds=float(shorts_sec.get("max_duration_seconds", 59.0)),
+        include_slow_mo=bool(shorts_sec.get("include_slow_mo", True)),
+        publish_offset_days=int(shorts_sec.get("publish_offset_days", 1)),
+        upload_thumbnail=bool(shorts_sec.get("upload_thumbnail", False)),
+        hashtags=short_hashtags,
+        cta_text=str(shorts_sec.get("cta_text", "Click to my channel to see full video")),
+        cta_bg_color=str(shorts_sec.get("cta_bg_color", "#CC0000")),
+    )
+
     return AppConfig(
         reports_dir=Path(resolved_reports_dir).expanduser().resolve(),
         videos_dir=Path(resolved_videos_dir).expanduser().resolve(),
@@ -329,4 +364,5 @@ def load_config(
         youtube=youtube_settings,
         inference=inference_settings,
         review=review_settings,
+        shorts=shorts_settings,
     )

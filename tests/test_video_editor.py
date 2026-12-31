@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from cycling_video_creator.video_editor import (
+    assemble_short_video,
     assemble_video,
     compute_full_clip_bounds,
     create_card_clip,
@@ -267,6 +268,76 @@ class TestVideoEditor(unittest.TestCase):
         # teaser (~1s) + card (~1s) + trimmed full (~1s) = ~3s (strictly less than untrimmed ~5s)
         self.assertGreater(trimmed_props.duration, 2.4)
         self.assertLess(trimmed_props.duration, 3.8)
+
+
+    def test_assemble_short_video_with_and_without_slow_mo_and_cap(self):
+        props = probe_video(self.source_video)
+        teaser_path = self.work_dir / "short_teaser.mp4"
+        create_teaser_clip(
+            source_video=self.source_video,
+            output_path=teaser_path,
+            incident_time=1.5,
+            before_seconds=0.5,
+            after_seconds=0.5,
+            props=props,
+        )
+        slow_mo_path = self.work_dir / "short_slo.mp4"
+        create_slow_mo_clip(
+            source_video=self.source_video,
+            output_path=slow_mo_path,
+            incident_time=1.5,
+            before_seconds=0.5,
+            after_seconds=0.5,
+            speed=0.5,
+            props=props,
+        )
+        backdrop_path = self.work_dir / "short_bg.png"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "lavfi", "-i", "color=c=#1e293b:s=1080x1920:d=0.1",
+                "-frames:v", "1", "-update", "1", str(backdrop_path),
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+
+        out_slo = self.work_dir / "short_with_slo.mp4"
+        assemble_short_video(
+            backdrop_image=backdrop_path,
+            teaser_clip=teaser_path,
+            slow_mo_clip=slow_mo_path,
+            output_path=out_slo,
+            props=props,
+            width=1080,
+            height=1920,
+            video_y=600,
+            video_height=608,
+            max_duration=59.0,
+        )
+        slo_props = probe_video(out_slo)
+        self.assertEqual(slo_props.width, 1080)
+        self.assertEqual(slo_props.height, 1920)
+        self.assertTrue(slo_props.has_audio)
+        self.assertGreater(slo_props.duration, 2.5)
+
+        out_cap = self.work_dir / "short_capped.mp4"
+        assemble_short_video(
+            backdrop_image=backdrop_path,
+            teaser_clip=teaser_path,
+            slow_mo_clip=None,
+            output_path=out_cap,
+            props=props,
+            width=1080,
+            height=1920,
+            video_y=600,
+            video_height=608,
+            max_duration=0.8,
+        )
+        cap_props = probe_video(out_cap)
+        self.assertEqual(cap_props.width, 1080)
+        self.assertEqual(cap_props.height, 1920)
+        self.assertLessEqual(cap_props.duration, 1.0)
 
 
 if __name__ == "__main__":

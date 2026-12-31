@@ -10,7 +10,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .models import IncidentReportData
 
@@ -24,6 +24,8 @@ class LocatedIncident:
     reason: str = ""
     teaser_start: Optional[float] = None
     teaser_end: Optional[float] = None
+    verified: bool = True
+    verification_note: str = ""
 
 
 def compute_teaser_bounds(
@@ -176,43 +178,163 @@ def compute_search_window(
     return start, min(max_window_seconds, duration - start)
 
 
-def locate_incident(
+_VERIFICATION_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "verified": {
+            "type": "boolean",
+            "description": (
+                "True only if the offending vehicle described is clearly visible in these frames "
+                "AND is actually committing the described offence in the right direction."
+            ),
+        },
+        "mismatch_reason": {
+            "type": "string",
+            "description": "Empty if verified; otherwise concisely explain what is wrong with these frames.",
+        },
+    },
+    "required": ["verified", "mismatch_reason"],
+}
+
+
+def _extract_verification_frames(
     source_video: Path,
-    duration: float,
-    report_data: IncidentReportData,
-    rough_timestamp: Optional[float] = None,
-    model: str = "gemini-3.8-flash",
-    api_key: Optional[str] = None,
-) -> Optional[LocatedIncident]:
-    """
-    Use Gemini video understanding on a lightweight 2fps proxy clip to find:
-    - incident_timestamp: centered so a teaser (-5s/+5s) starts ~2s before the manoeuvre begins
-    - thumbnail_timestamp: the clearest frame showing the offending vehicle
-    Returns None if detection is unavailable or fails.
-    """
-    key = api_key or os.getenv("GEMINI_API_KEY")
-    if not key:
-        return None
+    timestamps: List[float],
+    tmp_dir: Path,
+    max_width: int = 1280,
+) -> List[Tuple[float, bytes]]:
+    """Extract up to 4 unique higher-resolution JPEG frames around candidate timestamps."""
+    unique_ts: List[float] = []
+    for ts in timestamps:
+        rounded = round(max(0.0, float(ts)), 1)
+        if not any(abs(rounded - existing) < 0.4 for existing in unique_ts):
+            unique_ts.append(rounded)
+        if len(unique_ts) >= 4:
+            break
 
-    try:
-        from google import genai
-    except ImportError:
-        return None
+    frames: List[Tuple[float, bytes]] = []
+    for idx, ts in enumerate(unique_ts):
+        frame_path = tmp_dir / f"verify_{idx}.jpg"
+        cmd = [
+            "ffmpeg", "-y",
+            "-ss", f"{ts:.3f}",
+            "-i", str(source_video),
+            "-frames:v", "1",
+            "-vf", f"scale='min({max_width},iw)':-2",
+            "-q:v", "4",
+            "-update", "1",
+            str(frame_path),
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode == 0 and frame_path.is_file() and frame_path.stat().st_size > 0:
+            frames.append((ts, frame_path.read_bytes()))
+    return frames
 
-    win_start, win_dur = compute_search_window(duration, rough_timestamp)
-    if win_dur <= 0:
-        return None
 
-    vehicle_desc = " ".join(
-        part for part in (report_data.vehicle_details, report_data.vehicle_registration) if part
-    ).strip() or "offending vehicle"
-    screens_summary = " ".join(s.body_text for s in report_data.explanation_screens if s.body_text)
+def _call_interactions_with_fallback(
+    client: Any,
+    candidate_models: List[str],
+    inputs: List[Dict[str, Any]],
+    schema: Dict[str, Any],
+    context_label: str,
+) -> Any:
+    for idx, candidate_model in enumerate(candidate_models):
+        try:
+            return client.interactions.create(
+                model=candidate_model,
+                input=inputs,
+                response_format={
+                    "type": "text",
+                    "mime_type": "application/json",
+                    "schema": schema,
+                },
+            )
+        except Exception as exc:
+            err_lower = str(exc).lower()
+            is_transient = (
+                "503" in err_lower
+                or "429" in err_lower
+                or "service_unavailable" in err_lower
+                or "resource_exhausted" in err_lower
+                or "too many requests" in err_lower
+                or "high demand" in err_lower
+            )
+            if is_transient and idx + 1 < len(candidate_models):
+                logger.warning(
+                    "Model %s returned transient error during %s; falling back to %s...",
+                    candidate_model,
+                    context_label,
+                    candidate_models[idx + 1],
+                )
+                continue
+            logger.warning("%s failed (%s).", context_label, exc)
+            return None
+    return None
+
+
+def _verify_candidate_frames(
+    client: Any,
+    candidate_models: List[str],
+    frames: List[Tuple[float, bytes]],
+    vehicle_desc: str,
+    incident_summary: str,
+) -> Tuple[bool, str]:
+    """Verify candidate high-res frames actually show the matching vehicle and offence."""
+    if not frames:
+        return True, ""
 
     prompt = (
+        "You are verifying whether candidate video frames truly show a reported cycling incident.\n"
+        f"Expected offending vehicle: {vehicle_desc}\n"
+        f"Expected incident: {incident_summary}\n\n"
+        "Inspect the frames carefully and answer strictly:\n"
+        "1. Is the offending vehicle actually visible (NOT empty road or unrelated cyclists)?\n"
+        "2. Does its body type, colour, and plate (if legible) match the expected offending vehicle?\n"
+        "3. Does its direction and action match the expected offence? (For red-light jumps, it must travel "
+        "in the same direction as the cyclist or cross the cyclist's red stop line — NOT oncoming or "
+        "cross-street legal traffic. For wrong-way offences, it must drive against directional arrows/signs.)\n"
+        "Set `verified` to false if ANY check fails, and explain concisely in `mismatch_reason`."
+    )
+    inputs: List[Dict[str, Any]] = [{"type": "text", "text": prompt}]
+    for ts, jpeg_bytes in frames:
+        inputs.append({"type": "text", "text": f"Frame at {ts:.1f}s:"})
+        inputs.append({
+            "type": "image",
+            "data": base64.b64encode(jpeg_bytes).decode("ascii"),
+            "mime_type": "image/jpeg",
+        })
+
+    interaction = _call_interactions_with_fallback(
+        client=client,
+        candidate_models=candidate_models,
+        inputs=inputs,
+        schema=_VERIFICATION_SCHEMA,
+        context_label="incident frame verification",
+    )
+    if interaction is None or not getattr(interaction, "output_text", None):
+        return True, ""
+    try:
+        data = json.loads(interaction.output_text)
+    except Exception:
+        return True, ""
+    if "verified" not in data:
+        # Backward-compatible with mocks/responses that don't supply verification payloads
+        return True, ""
+    return bool(data.get("verified")), str(data.get("mismatch_reason", "")).strip()
+
+
+def _build_locator_prompt(
+    win_dur: float,
+    vehicle_desc: str,
+    location: str,
+    incident_summary: str,
+    rejection_note: Optional[str] = None,
+) -> str:
+    base_prompt = (
         "You are locating the exact moment of a cycling road-traffic incident in a bike-camera video.\n"
         f"Offending vehicle: {vehicle_desc}\n"
-        f"Location: {report_data.location or 'Unknown'}\n"
-        f"Incident summary: {screens_summary or report_data.suggested_youtube_title}\n\n"
+        f"Location: {location or 'Unknown'}\n"
+        f"Incident summary: {incident_summary}\n\n"
         f"This video clip is {win_dur:.1f} seconds long. Every frame has its exact timestamp in seconds "
         "printed in yellow in the top-left corner (e.g. '87.500s'). Read the timestamps directly from the "
         "yellow overlay!\n"
@@ -221,6 +343,13 @@ def locate_incident(
         "filters past the vehicle in a traffic queue). A vehicle may appear earlier, leave the camera's field "
         "of view (behind the cyclist), and then reappear later when it causes the incident. Watch the ENTIRE "
         "clip through to the actual conflict, collision, close pass, cut-across, U-turn, or sudden braking/swerving.\n"
+        "RED-LIGHT JUMPS: The offending vehicle must travel in the SAME direction as the cyclist (or cross the "
+        "cyclist's red stop line) while the cyclist's signal is red — NEVER pick an oncoming or cross-street "
+        "vehicle moving legally on its own green light.\n"
+        "WRONG-WAY / ONE-WAY STREETS: Match the vehicle actually driving against painted directional road arrows "
+        "or No Entry signs — NOT empty road before or after it passes.\n"
+        "MULTIPLE VEHICLES / DOUBLE-INCIDENT CLIPS: Match the exact vehicle body type (e.g. Luton box van vs "
+        "standard panel van, moped vs bicycle), colour, and registration plate when multiple vehicles appear.\n"
         "REAR-END / OFF-CAMERA IMPACTS: If the incident is a rear-end collision or hit from behind, the "
         "offending vehicle may NOT be visible in the forward-facing camera at the exact instant of impact. "
         "Look for the cyclist slowing/stopping followed by a sudden violent camera jolt, tilt, or fall, "
@@ -239,65 +368,18 @@ def locate_incident(
         "the camera was jolted/facing away at impact).\n"
         "If you cannot see the incident in the clip, set `found` to false."
     )
+    if rejection_note:
+        return base_prompt + f"\n\n{rejection_note}"
+    return base_prompt
 
-    with tempfile.TemporaryDirectory(prefix="incident_locator_") as tmp_str:
-        proxy_path = Path(tmp_str) / "proxy.mp4"
-        try:
-            create_analysis_proxy(source_video, proxy_path, win_start, win_dur)
-        except Exception as exc:
-            logger.warning("Could not create video analysis proxy (%s); using rough timestamp.", exc)
-            return None
 
-        encoded_video = base64.b64encode(proxy_path.read_bytes()).decode("ascii")
-
-    client = genai.Client(api_key=key)
-    candidate_models = [model]
-    if model == "gemini-3.8-flash":
-        candidate_models.append("gemini-3.5-flash-lite")
-
-    interaction = None
-    for idx, candidate_model in enumerate(candidate_models):
-        try:
-            interaction = client.interactions.create(
-                model=candidate_model,
-                input=[
-                    {"type": "text", "text": prompt},
-                    {
-                        "type": "video",
-                        "data": encoded_video,
-                        "mime_type": "video/mp4",
-                    },
-                ],
-                response_format={
-                    "type": "text",
-                    "mime_type": "application/json",
-                    "schema": _LOCATOR_SCHEMA,
-                },
-            )
-            break
-        except Exception as exc:
-            err_lower = str(exc).lower()
-            is_transient = (
-                "503" in err_lower
-                or "429" in err_lower
-                or "service_unavailable" in err_lower
-                or "resource_exhausted" in err_lower
-                or "too many requests" in err_lower
-                or "high demand" in err_lower
-            )
-            if is_transient and idx + 1 < len(candidate_models):
-                logger.warning(
-                    "Model %s returned transient error during video timestamp detection; falling back to %s...",
-                    candidate_model,
-                    candidate_models[idx + 1],
-                )
-                continue
-            logger.warning("Video timestamp detection failed (%s); using rough timestamp.", exc)
-            return None
-
-    if interaction is None or not interaction.output_text:
+def _parse_located_candidate(
+    interaction: Any,
+    win_start: float,
+    win_dur: float,
+) -> Optional[Tuple[float, float, float, float, str]]:
+    if interaction is None or not getattr(interaction, "output_text", None):
         return None
-
     try:
         result = json.loads(interaction.output_text)
     except Exception:
@@ -327,8 +409,136 @@ def locate_incident(
     if not (0.0 <= thumb_offset <= win_dur):
         thumb_offset = peak_offset
 
-    # Anchor incident_timestamp at the exact peak/conflict (for slow-mo replay)
-    # and compute dynamic teaser bounds covering the full vehicle interaction [start, end].
+    reason = str(result.get("reason", ""))
+    return start_offset, peak_offset, end_offset, thumb_offset, reason
+
+
+def locate_incident(
+    source_video: Path,
+    duration: float,
+    report_data: IncidentReportData,
+    rough_timestamp: Optional[float] = None,
+    model: str = "gemini-3.8-flash",
+    api_key: Optional[str] = None,
+    verify_frames: bool = True,
+) -> Optional[LocatedIncident]:
+    """
+    Use Gemini video understanding on a lightweight 2fps proxy clip to find:
+    - incident_timestamp: centered so a teaser (-5s/+5s) starts ~2s before the manoeuvre begins
+    - thumbnail_timestamp: the clearest frame showing the offending vehicle
+    Performs a high-resolution frame verification pass (with 1 automatic retry if rejected).
+    Returns None if detection is unavailable or fails.
+    """
+    key = api_key or os.getenv("GEMINI_API_KEY")
+    if not key:
+        return None
+
+    try:
+        from google import genai
+    except ImportError:
+        return None
+
+    win_start, win_dur = compute_search_window(duration, rough_timestamp)
+    if win_dur <= 0:
+        return None
+
+    vehicle_desc = " ".join(
+        part for part in (report_data.vehicle_details, report_data.vehicle_registration) if part
+    ).strip() or "offending vehicle"
+    screens_summary = " ".join(s.body_text for s in report_data.explanation_screens if s.body_text)
+    desc_summary = (report_data.suggested_youtube_description or "").strip()
+    summary_parts = [p for p in (screens_summary, desc_summary) if p]
+    incident_summary = " ".join(summary_parts) or report_data.suggested_youtube_title
+
+    client = genai.Client(api_key=key)
+    candidate_models = [model]
+    if model == "gemini-3.8-flash":
+        candidate_models.append("gemini-3.5-flash-lite")
+
+    with tempfile.TemporaryDirectory(prefix="incident_locator_") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        proxy_path = tmp_dir / "proxy.mp4"
+        try:
+            create_analysis_proxy(source_video, proxy_path, win_start, win_dur)
+        except Exception as exc:
+            logger.warning("Could not create video analysis proxy (%s); using rough timestamp.", exc)
+            return None
+
+        encoded_video = base64.b64encode(proxy_path.read_bytes()).decode("ascii")
+
+        def run_pass1(rejection_note: Optional[str] = None) -> Optional[Tuple[float, float, float, float, str]]:
+            prompt = _build_locator_prompt(
+                win_dur=win_dur,
+                vehicle_desc=vehicle_desc,
+                location=report_data.location or "Unknown",
+                incident_summary=incident_summary,
+                rejection_note=rejection_note,
+            )
+            interaction = _call_interactions_with_fallback(
+                client=client,
+                candidate_models=candidate_models,
+                inputs=[
+                    {"type": "text", "text": prompt},
+                    {
+                        "type": "video",
+                        "data": encoded_video,
+                        "mime_type": "video/mp4",
+                    },
+                ],
+                schema=_LOCATOR_SCHEMA,
+                context_label="video timestamp detection",
+            )
+            return _parse_located_candidate(interaction, win_start, win_dur)
+
+        candidate = run_pass1()
+        if candidate is None:
+            return None
+
+        verified = True
+        verification_note = ""
+        if verify_frames:
+            for attempt in range(2):
+                start_o, peak_o, end_o, thumb_o, _ = candidate
+                abs_ts = [
+                    win_start + start_o,
+                    win_start + peak_o,
+                    win_start + end_o,
+                    win_start + thumb_o,
+                ]
+                frames = _extract_verification_frames(source_video, abs_ts, tmp_dir)
+                verified, verification_note = _verify_candidate_frames(
+                    client=client,
+                    candidate_models=candidate_models,
+                    frames=frames,
+                    vehicle_desc=vehicle_desc,
+                    incident_summary=incident_summary,
+                )
+                if verified or attempt == 1:
+                    if not verified:
+                        logger.warning(
+                            "Retry candidate around %.1fs still flagged during verification (%s).",
+                            win_start + peak_o,
+                            verification_note,
+                        )
+                    break
+
+                logger.warning(
+                    "Candidate around %.1fs rejected during frame verification (%s); retrying Pass 1...",
+                    win_start + peak_o,
+                    verification_note,
+                )
+                rejection_note = (
+                    f"PREVIOUS CANDIDATE REJECTED: Your earlier pick around {peak_o:.1f}s was rejected "
+                    f"because: {verification_note or 'frames did not match the reported vehicle/offence'}. "
+                    "Watch the ENTIRE clip carefully and find the actual offending vehicle and offence."
+                )
+                retry_candidate = run_pass1(rejection_note=rejection_note)
+                if retry_candidate is None:
+                    break
+                candidate = retry_candidate
+
+    start_offset, peak_offset, end_offset, thumb_offset, reason = candidate
+
     t_start_rel, t_end_rel = compute_teaser_bounds(
         start_offset=start_offset,
         peak_offset=peak_offset,
@@ -339,14 +549,14 @@ def locate_incident(
     thumb_ts = round(win_start + thumb_offset, 1)
     teaser_start = round(win_start + t_start_rel, 1)
     teaser_end = round(win_start + t_end_rel, 1)
-    reason = str(result.get("reason", ""))
     logger.info(
-        "Refined timestamps via video analysis: peak=%.1fs, teaser=%.1fs-%.1fs (%.1fs), thumbnail=%.1fs (%s)",
+        "Refined timestamps via video analysis: peak=%.1fs, teaser=%.1fs-%.1fs (%.1fs), thumbnail=%.1fs, verified=%s (%s)",
         incident_ts,
         teaser_start,
         teaser_end,
         teaser_end - teaser_start,
         thumb_ts,
+        verified,
         reason,
     )
     return LocatedIncident(
@@ -355,6 +565,8 @@ def locate_incident(
         reason=reason,
         teaser_start=teaser_start,
         teaser_end=teaser_end,
+        verified=verified,
+        verification_note=verification_note,
     )
 
 

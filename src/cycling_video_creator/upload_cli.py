@@ -50,6 +50,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--draft-only", action="store_true", help="Upload as unscheduled private drafts.")
     parser.add_argument("--publish-now", action="store_true", help="Upload as public immediately (no schedule).")
     parser.add_argument("--no-thumbnail", action="store_true", help="Skip thumbnail generation/upload.")
+    parser.add_argument("--no-shorts", action="store_true", help="Skip uploading companion YouTube Shorts.")
+    parser.add_argument("--shorts-only", action="store_true", help="Upload only pending YouTube Shorts (<ref>_short.mp4).")
     parser.add_argument(
         "--delete-mp4-after-upload",
         action="store_true",
@@ -147,6 +149,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         draft_only=args.draft_only,
         publish_now=args.publish_now,
         upload_thumbnail=False if args.no_thumbnail else None,
+        upload_shorts=False if args.no_shorts else None,
+        shorts_only=args.shorts_only,
         delete_mp4_after_upload=args.delete_mp4_after_upload,
         force=args.force,
         dry_run=args.dry_run,
@@ -159,18 +163,30 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("-" * 60)
         for item in summary["items"]:
             local_str = _format_local_slot(item["publish_at"], cfg.youtube.timezone)
-            print(f"  {item['report_ref']} | {local_str} ({item['publish_at']}) | {item['title']}")
+            label = f"{item['report_ref']} [SHORT]" if item.get("shorts_only") else item["report_ref"]
+            print(f"  {label} | {local_str} ({item['publish_at']}) | {item['title']}")
+            if not item.get("shorts_only") and item.get("short_publish_at"):
+                short_slot = item["short_publish_at"]
+                short_local = (
+                    short_slot
+                    if short_slot in ("PUBLIC NOW", "DRAFT (private)")
+                    else f"{_format_local_slot(short_slot, cfg.youtube.timezone)} ({short_slot})"
+                )
+                print(f"    └─ Short: {short_local}")
     else:
         print(
             f"UPLOAD COMPLETE: uploaded={summary['uploaded']} | "
+            f"shorts_uploaded={summary.get('shorts_uploaded', 0)} | "
             f"failed={summary['failed']} | queued_total={summary['total_queued']}"
         )
         print(f"State file: {summary['state_file']}")
-        studio_links = [
-            (item["report_ref"], item.get("studio_editor_url"))
-            for item in summary["items"]
-            if item.get("status") == "uploaded" and item.get("studio_editor_url")
-        ]
+        studio_links = []
+        for item in summary["items"]:
+            if item.get("status") == "uploaded" and item.get("studio_editor_url"):
+                studio_links.append((item["report_ref"], item.get("studio_editor_url")))
+            short_info = item.get("short")
+            if isinstance(short_info, dict) and short_info.get("status") == "uploaded" and short_info.get("studio_editor_url"):
+                studio_links.append((f"{item['report_ref']} [SHORT]", short_info.get("studio_editor_url")))
         if studio_links:
             print("-" * 60)
             print("YouTube Studio Editor links (for 1-click End screen -> Import from video):")

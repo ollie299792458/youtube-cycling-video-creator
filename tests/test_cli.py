@@ -84,6 +84,27 @@ class TestCLI(unittest.TestCase):
         output_video = self.output_dir / "123456_completed.mp4"
         self.assertTrue(output_video.exists())
         self.assertGreater(output_video.stat().st_size, 0)
+        short_video = self.output_dir / "123456_short.mp4"
+        self.assertTrue(short_video.exists())
+        self.assertGreater(short_video.stat().st_size, 0)
+
+    def test_cli_no_short_skips_short_render(self):
+        with patch.dict(os.environ, {"GEMINI_API_KEY": ""}):
+            ret = main([
+                "123456",
+                "--reports-dir", str(self.reports_dir),
+                "--videos-dir", str(self.videos_dir),
+                "--output-dir", str(self.output_dir),
+                "--incident-time", "1.5",
+                "--teaser-before", "0.5",
+                "--teaser-after", "0.5",
+                "--screen-duration", "1.0",
+                "--no-short",
+                "--offline-fallback",
+            ])
+        self.assertEqual(ret, 0)
+        self.assertTrue((self.output_dir / "123456_completed.mp4").exists())
+        self.assertFalse((self.output_dir / "123456_short.mp4").exists())
 
     def test_cli_review_text_approve(self):
         with patch.dict(os.environ, {"GEMINI_API_KEY": ""}), patch("builtins.input", side_effect=["a"]):
