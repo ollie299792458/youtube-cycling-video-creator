@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -132,6 +133,7 @@ def save_metadata_files(
     pdf_path: Optional[Path],
     incident_ts: Optional[float],
     thumbnail_ts: Optional[float],
+    existing_meta: Optional[dict] = None,
 ) -> tuple[Path, Path, dict]:
     """Persist <ref>_metadata.json (atomically), <ref>_youtube_details.txt, and review_state backup."""
     cfg.ensure_output_dir()
@@ -139,6 +141,10 @@ def save_metadata_files(
     meta_txt_path = cfg.output_dir / f"{ref}_youtube_details.txt"
 
     meta_dict = report_data.to_dict() if hasattr(report_data, "to_dict") else report_data.model_dump()
+    if isinstance(existing_meta, dict):
+        for key in ("youtube", "youtube_short"):
+            if isinstance(existing_meta.get(key), dict):
+                meta_dict[key] = existing_meta[key]
     meta_dict["source_video"] = str(matched_video)
     meta_dict["source_pdf"] = str(pdf_path) if pdf_path else None
     meta_dict["incident_timestamp"] = incident_ts
@@ -784,6 +790,18 @@ def main(argv=None) -> int:
         logger.error("No matching video file found in %s", cfg.videos_dir)
         return 1
 
+    # Warn if report incident_date year conflicts with a YYYYMMDD prefix in the video filename.
+    report_year_match = re.search(r"\b(20\d{2})\b", report_data.incident_date or "")
+    video_year_match = re.search(r"\b(20\d{2})\d{4}\b", matched_video.name)
+    if report_year_match and video_year_match and report_year_match.group(1) != video_year_match.group(1):
+        logger.warning(
+            "Year mismatch detected: report incident_date is '%s' (year %s) but video filename '%s' indicates year %s. Please verify the report date before uploading.",
+            report_data.incident_date,
+            report_year_match.group(1),
+            matched_video.name,
+            video_year_match.group(1),
+        )
+
     # 5. Determine Incident Timestamp
     incident_ts = None
     thumbnail_ts = parse_timestamp_str(args.thumbnail_time) if args.thumbnail_time else None
@@ -811,6 +829,7 @@ def main(argv=None) -> int:
         pdf_path=pdf_path,
         incident_ts=incident_ts,
         thumbnail_ts=thumbnail_ts,
+        existing_meta=raw_meta_dict,
     )
     logger.info("Saved YouTube metadata to %s and %s", meta_json_path, meta_txt_path)
 
@@ -867,6 +886,15 @@ def main(argv=None) -> int:
         if located is not None:
             incident_ts = located.incident_timestamp
             meta_dict["incident_timestamp"] = incident_ts
+            meta_dict["locator_verified"] = bool(located.verified)
+            if located.verification_note:
+                meta_dict["locator_verification_note"] = located.verification_note
+            if not located.verified:
+                logger.warning(
+                    "Incident locator could not confirm the exact frame for %s (%s). Review the teaser timestamp manually.",
+                    args.report_ref,
+                    located.verification_note or "unverified",
+                )
             if thumbnail_ts is None:
                 meta_dict["thumbnail_timestamp"] = located.thumbnail_timestamp
             if (
@@ -878,6 +906,16 @@ def main(argv=None) -> int:
                 teaser_end = located.teaser_end
                 meta_dict["teaser_start"] = teaser_start
                 meta_dict["teaser_end"] = teaser_end
+            atomic_write_json(meta_json_path, meta_dict)
+
+    if teaser_start is None or teaser_end is None:
+        computed_start = max(0.0, incident_ts - cfg.video.teaser_before_seconds)
+        computed_end = min(props.duration, incident_ts + cfg.video.teaser_after_seconds)
+        if computed_end > computed_start:
+            teaser_start = computed_start
+            teaser_end = computed_end
+            meta_dict["teaser_start"] = teaser_start
+            meta_dict["teaser_end"] = teaser_end
             atomic_write_json(meta_json_path, meta_dict)
 
     output_video_path = render_video_pipeline(

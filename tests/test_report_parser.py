@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 from cycling_video_creator.config import ChannelSettings, load_config
 from cycling_video_creator.report_parser import (
+    _extract_pdf_incident_date,
     build_copywriting_rules,
     parse_police_report,
     sanitize_report_text,
@@ -233,6 +234,42 @@ Jane Alice Doe
 
         default_rules = build_copywriting_rules(require_plate=True, channel_settings=ChannelSettings())
         self.assertIn("AB12 CDE", default_rules)
+        self.assertIn("NEVER generalize, stereotype, or blame a whole category of road users", default_rules)
+
+    def test_extract_pdf_incident_date_overrides_llm_year(self):
+        sample_text = (
+            "Date: 26 October 2021\n"
+            "Incident details\n"
+            "Date of the incident\n"
+            "25/10/2021\n"
+            "Time of the incident\n"
+            "08:20\n"
+        )
+        self.assertEqual(_extract_pdf_incident_date(sample_text), "2021-10-25 08:20:00")
+        self.assertIsNone(_extract_pdf_incident_date("No incident date header here"))
+
+        pdf_file = Path(self.temp_dir.name) / "date_override.pdf"
+        pdf_file.write_text(sample_text, encoding="utf-8")
+
+        mock_interaction = MagicMock()
+        mock_interaction.output_text = json.dumps({
+            "report_reference": "REF-DATE",
+            "incident_date": "2025-10-25 08:20:00",
+            "video_filenames": ["CLIP_01.mp4"],
+            "explanation_screens": [{"heading": "", "body_text": "AB12 CDE used a phone while driving."}],
+            "suggested_youtube_title": "Phone Use - AB12 CDE",
+            "suggested_youtube_description": "Recorded in October 2021.",
+        })
+        mock_client = MagicMock()
+        mock_client.interactions.create.return_value = mock_interaction
+        mock_genai_mod = types.ModuleType("google.genai")
+        mock_genai_mod.Client = MagicMock(return_value=mock_client)
+        mock_google_mod = types.ModuleType("google")
+        mock_google_mod.genai = mock_genai_mod
+
+        with patch.dict(sys.modules, {"google": mock_google_mod, "google.genai": mock_genai_mod}):
+            parsed = parse_police_report(pdf_path=pdf_file, api_key="test-key")
+        self.assertEqual(parsed.incident_date, "2021-10-25 08:20:00")
 
 
 if __name__ == "__main__":

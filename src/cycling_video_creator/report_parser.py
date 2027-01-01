@@ -136,6 +136,37 @@ def extract_sanitized_report_text(pdf_path: Path) -> str:
     return sanitize_report_text(raw_text)
 
 
+def _extract_pdf_incident_date(sanitized_text: str) -> Optional[str]:
+    """
+    Deterministically parse 'Date of the incident' (DD/MM/YYYY) and optional
+    'Time of the incident' (HH:MM) from sanitized police report text so an LLM
+    cannot hallucinate the wrong year.
+    """
+    lines = [ln.strip() for ln in sanitized_text.splitlines() if ln.strip()]
+    iso_date: Optional[str] = None
+    time_part: Optional[str] = None
+
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        if iso_date is None and low == "date of the incident" and idx + 1 < len(lines):
+            m = re.match(r"^(\d{1,2})/(\d{1,2})/(\d{4})$", lines[idx + 1])
+            if m:
+                day, month, year = int(m.group(1)), int(m.group(2)), int(m.group(3))
+                if 1 <= month <= 12 and 1 <= day <= 31:
+                    iso_date = f"{year:04d}-{month:02d}-{day:02d}"
+        elif time_part is None and low == "time of the incident" and idx + 1 < len(lines):
+            m = re.match(r"^(\d{1,2}):(\d{2})(?::(\d{2}))?$", lines[idx + 1])
+            if m:
+                hh, mm = int(m.group(1)), int(m.group(2))
+                ss = int(m.group(3)) if m.group(3) else 0
+                if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+                    time_part = f"{hh:02d}:{mm:02d}:{ss:02d}"
+
+    if not iso_date:
+        return None
+    return f"{iso_date} {time_part}" if time_part else iso_date
+
+
 def build_copywriting_rules(
     require_plate: bool = True,
     channel_settings: Optional[ChannelSettings] = None,
@@ -165,6 +196,7 @@ def build_copywriting_rules(
         f"{examples_block}\n"
         "   STRICT RULES for the slides:\n"
         "   - Be directly critical of the driver's (or road user's) dangerous, selfish, or careless behaviour — never soften or hedge it with passive phrasing like 'leaves little room for error' or 'zero room for error'.\n"
+        "   - Criticize ONLY this specific driver's (or rider's) actions — NEVER generalize, stereotype, or blame a whole category of road users (e.g. do NOT write 'white van drivers', 'taxi drivers', 'BMW drivers', 'moped riders', or 'all drivers' — write 'this driver' or refer to the specific plate instead).\n"
         "   - Call out the real-world danger clearly (e.g. forcing the cyclist to brake hard to avoid a collision, risking someone's safety to save two seconds, cutting across a cyclist right after overtaking, squeezing past well under 1.5m).\n"
         "   - Keep each slide super short: 1 punchy sentence (~10-18 words, max ~105 characters) so it reads effortlessly on screen.\n"
         "   - Split across 2 slides when helpful (e.g., Slide 1: sharp call-out or rhetorical question about the manoeuvre; Slide 2: license plate (if known) + direct road-safety call-out).\n"
@@ -289,6 +321,9 @@ def parse_police_report(
     parsed = IncidentReportData.model_validate_json(output_text)
     if not parsed.report_reference:
         parsed.report_reference = pdf_path.stem
+    pdf_date = _extract_pdf_incident_date(sanitized_text)
+    if pdf_date:
+        parsed.incident_date = pdf_date
     return parsed
 
 

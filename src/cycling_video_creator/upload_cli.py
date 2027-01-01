@@ -15,7 +15,7 @@ from .config import load_config
 from .scheduler import parse_publish_time, parse_utc_timestamp
 from .upload_state import seed_upload
 from .youtube_auth import build_youtube_service, get_credentials
-from .youtube_uploader import upload_queued_videos
+from .youtube_uploader import update_uploaded_metadata, upload_queued_videos
 
 logging.basicConfig(
     level=logging.INFO,
@@ -52,6 +52,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--no-thumbnail", action="store_true", help="Skip thumbnail generation/upload.")
     parser.add_argument("--no-shorts", action="store_true", help="Skip uploading companion YouTube Shorts.")
     parser.add_argument("--shorts-only", action="store_true", help="Upload only pending YouTube Shorts (<ref>_short.mp4).")
+    parser.add_argument(
+        "--update-metadata",
+        action="store_true",
+        help="Update title, description, and tags of already-uploaded videos (and Shorts) in-place on YouTube.",
+    )
     parser.add_argument(
         "--delete-mp4-after-upload",
         action="store_true",
@@ -139,6 +144,34 @@ def main(argv: Optional[List[str]] = None) -> int:
             open_browser=args.open_browser,
         )
 
+    if args.update_metadata:
+        summary = update_uploaded_metadata(
+            cfg=cfg,
+            service=service,
+            only_ref=args.report_ref,
+            include_regular=not args.shorts_only,
+            include_shorts=not args.no_shorts,
+            dry_run=args.dry_run,
+        )
+        print("\n" + "=" * 60)
+        if args.dry_run:
+            print(f"DRY RUN METADATA UPDATE: {len(summary['items'])} video(s)")
+        else:
+            print(
+                f"METADATA UPDATE COMPLETE: updated={summary['updated']} | "
+                f"unchanged={summary['unchanged']} | not_found={summary['not_found']} | "
+                f"failed={summary['failed']}"
+            )
+        print(f"State file: {summary['state_file']}")
+        if summary["items"]:
+            print("-" * 60)
+            for item in summary["items"]:
+                label = f"{item['report_ref']} [SHORT]" if item.get("is_short") else item["report_ref"]
+                vid = item.get("video_id") or "-"
+                print(f"  {label} | {vid} | {item['status']} | {item.get('title', '')}")
+        print("=" * 60)
+        return 1 if summary["failed"] > 0 or summary["quota_stopped"] else 0
+
     summary = upload_queued_videos(
         cfg=cfg,
         service=service,
@@ -183,7 +216,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         studio_links = []
         for item in summary["items"]:
             if item.get("status") == "uploaded" and item.get("studio_editor_url"):
-                studio_links.append((item["report_ref"], item.get("studio_editor_url")))
+                label = f"{item['report_ref']} [SHORT]" if item.get("is_short") else item["report_ref"]
+                studio_links.append((label, item.get("studio_editor_url")))
             short_info = item.get("short")
             if isinstance(short_info, dict) and short_info.get("status") == "uploaded" and short_info.get("studio_editor_url"):
                 studio_links.append((f"{item['report_ref']} [SHORT]", short_info.get("studio_editor_url")))

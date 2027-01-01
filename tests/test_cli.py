@@ -6,7 +6,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cycling_video_creator.cli import main, parse_timestamp_str
+from cycling_video_creator.cli import main, parse_timestamp_str, save_metadata_files
+from cycling_video_creator.config import AppConfig
+from cycling_video_creator.incident_locator import LocatedIncident
+from cycling_video_creator.models import ExplanationScreen, IncidentReportData
+from cycling_video_creator.video_editor import VideoProperties
 
 
 class TestCLI(unittest.TestCase):
@@ -227,6 +231,130 @@ class TestCLI(unittest.TestCase):
             ])
         self.assertEqual(ret2, 0)
         self.assertTrue((self.output_dir / "20261104_mystery_completed.mp4").is_file())
+
+    def test_save_metadata_files_preserves_youtube_blocks(self):
+        cfg = AppConfig(output_dir=self.output_dir)
+        report = IncidentReportData(
+            report_reference="966-00001-25-0101-VE",
+            incident_date="15/06/2025",
+            vehicle_registration="AB12 CDE",
+            suggested_youtube_title="Close Pass AB12 CDE",
+            suggested_youtube_description="Driver squeezed past.",
+            explanation_screens=[ExplanationScreen(screen_number=1, body_text="Too close.")],
+        )
+        existing_meta = {
+            "youtube": {"video_id": "TEST_VID_001", "publish_at": "2026-01-01T18:00:00Z"},
+            "youtube_short": {"video_id": "TEST_SHORT_001", "publish_at": "2026-01-02T18:00:00Z"},
+        }
+        meta_json_path, _, meta_dict = save_metadata_files(
+            cfg=cfg,
+            ref="966-00001-25-0101-VE",
+            report_data=report,
+            matched_video=self.clip,
+            pdf_path=None,
+            incident_ts=12.0,
+            thumbnail_ts=12.5,
+            existing_meta=existing_meta,
+        )
+        saved = json.loads(meta_json_path.read_text(encoding="utf-8"))
+        self.assertEqual(meta_dict["youtube"]["video_id"], "TEST_VID_001")
+        self.assertEqual(saved["youtube"]["video_id"], "TEST_VID_001")
+        self.assertEqual(saved["youtube_short"]["video_id"], "TEST_SHORT_001")
+
+    def test_from_metadata_manual_override_persists_teaser_bounds_and_youtube_blocks(self):
+        ref = "966-00001-25-0101-VE"
+        meta_path = self.output_dir / f"{ref}_metadata.json"
+        initial_meta = {
+            "report_reference": ref,
+            "incident_date": "15/06/2025",
+            "location": "High Street",
+            "vehicle_registration": "AB12 CDE",
+            "source_video": str(self.clip),
+            "incident_timestamp": 10.0,
+            "teaser_start": 5.0,
+            "teaser_end": 15.0,
+            "suggested_youtube_title": "Close Pass AB12 CDE",
+            "suggested_youtube_description": "Driver squeezed past.",
+            "explanation_screens": [{"screen_number": 1, "body_text": "Too close."}],
+            "youtube": {"video_id": "TEST_VID_001"},
+            "youtube_short": {"video_id": "TEST_SHORT_001"},
+        }
+        meta_path.write_text(json.dumps(initial_meta), encoding="utf-8")
+
+        fake_props = VideoProperties(width=1280, height=720, fps=30.0, duration=60.0, has_audio=True)
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": ""}),
+            patch("cycling_video_creator.cli.probe_video", return_value=fake_props),
+            patch(
+                "cycling_video_creator.cli.render_video_pipeline",
+                return_value=self.output_dir / f"{ref}_completed.mp4",
+            ),
+        ):
+            ret = main([
+                ref,
+                "--from-metadata", str(meta_path),
+                "--output-dir", str(self.output_dir),
+                "--videos-dir", str(self.videos_dir),
+                "--incident-time", "25",
+                "--teaser-before", "4",
+                "--teaser-after", "6",
+                "--no-auto-timestamp",
+            ])
+
+        self.assertEqual(ret, 0)
+        saved = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertEqual(saved["youtube"]["video_id"], "TEST_VID_001")
+        self.assertEqual(saved["youtube_short"]["video_id"], "TEST_SHORT_001")
+        self.assertAlmostEqual(saved["teaser_start"], 21.0, places=2)
+        self.assertAlmostEqual(saved["teaser_end"], 31.0, places=2)
+
+    def test_auto_locator_persists_verification_fields(self):
+        ref = "966-00001-25-0101-VE"
+        meta_path = self.output_dir / f"{ref}_metadata.json"
+        initial_meta = {
+            "report_reference": ref,
+            "incident_date": "15/06/2025",
+            "location": "High Street",
+            "vehicle_registration": "AB12 CDE",
+            "source_video": str(self.clip),
+            "suggested_youtube_title": "Close Pass AB12 CDE",
+            "suggested_youtube_description": "Driver squeezed past.",
+            "explanation_screens": [{"screen_number": 1, "body_text": "Too close."}],
+        }
+        meta_path.write_text(json.dumps(initial_meta), encoding="utf-8")
+
+        fake_props = VideoProperties(width=1280, height=720, fps=30.0, duration=60.0, has_audio=True)
+        located = LocatedIncident(
+            incident_timestamp=20.0,
+            thumbnail_timestamp=20.5,
+            reason="close pass",
+            teaser_start=15.0,
+            teaser_end=26.0,
+            verified=False,
+            verification_note="Frame ambiguous",
+        )
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": ""}),
+            patch("cycling_video_creator.cli.probe_video", return_value=fake_props),
+            patch("cycling_video_creator.cli.locate_incident", return_value=located),
+            patch(
+                "cycling_video_creator.cli.render_video_pipeline",
+                return_value=self.output_dir / f"{ref}_completed.mp4",
+            ),
+        ):
+            ret = main([
+                ref,
+                "--from-metadata", str(meta_path),
+                "--output-dir", str(self.output_dir),
+                "--videos-dir", str(self.videos_dir),
+            ])
+
+        self.assertEqual(ret, 0)
+        saved = json.loads(meta_path.read_text(encoding="utf-8"))
+        self.assertIs(saved["locator_verified"], False)
+        self.assertEqual(saved["locator_verification_note"], "Frame ambiguous")
+        self.assertAlmostEqual(saved["teaser_start"], 15.0, places=2)
+        self.assertAlmostEqual(saved["teaser_end"], 26.0, places=2)
 
 
 if __name__ == "__main__":

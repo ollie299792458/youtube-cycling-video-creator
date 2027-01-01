@@ -9,12 +9,20 @@ from unittest.mock import MagicMock, patch
 
 from cycling_video_creator.config import AppConfig, ShortsSettings, YouTubeSettings
 from cycling_video_creator.upload_cli import main as upload_cli_main
-from cycling_video_creator.upload_state import is_short_uploaded, load_upload_state, seed_upload
+from cycling_video_creator.upload_state import (
+    is_short_uploaded,
+    load_upload_state,
+    record_short_upload,
+    save_upload_state,
+    seed_upload,
+)
 from cycling_video_creator.youtube_uploader import (
     compute_short_publish_at,
     discover_upload_queue,
     format_short_description,
+    format_youtube_description,
     format_youtube_title,
+    update_uploaded_metadata,
     upload_queued_videos,
 )
 
@@ -424,6 +432,28 @@ class TestYouTubeUploader(unittest.TestCase):
         self.assertIn("Recorded in June 2026.", desc)
         self.assertIn("#shorts #cycling", desc)
 
+    def test_descriptions_never_duplicate_existing_month_year_even_if_year_differs(self):
+        mismatched_dt = datetime(2025, 10, 25, 8, 20, tzinfo=timezone.utc)
+        raw = "Driver caught on phone in traffic. Recorded in October 2021."
+
+        reg_desc = format_youtube_description(
+            raw_desc=raw,
+            incident_dt=mismatched_dt,
+            vehicle_registration="AB12 CDE",
+        )
+        self.assertIn("Recorded in October 2021.", reg_desc)
+        self.assertNotIn("Recorded in October 2025.", reg_desc)
+
+        short_desc = format_short_description(
+            raw_desc=raw,
+            incident_dt=mismatched_dt,
+            vehicle_registration="AB12 CDE",
+            regular_video_id="reg123",
+            hashtags=["#shorts", "#cycling"],
+        )
+        self.assertIn("Recorded in October 2021.", short_desc)
+        self.assertNotIn("Recorded in October 2025.", short_desc)
+
     def test_dual_upload_staggered_schedule_and_force_deletes_old_short(self):
         self._add_rendered_video("REF-S", "01/09/2026 09:00", "Wrong Way Van")
         (self.output_dir / "REF-S_short.mp4").write_bytes(b"fake-short-mp4")
@@ -508,6 +538,119 @@ class TestYouTubeUploader(unittest.TestCase):
         self.assertEqual(summary["uploaded"], 1)
         self.assertEqual(summary["shorts_uploaded"], 0)
         self.assertEqual(fake_service.videos.return_value.insert.call_count, 1)
+
+    def test_update_uploaded_metadata_updates_changed_skips_unchanged_and_respects_flags(self):
+        ref = "966-00001-25-0101-VE"
+        self._add_rendered_video(ref, "15/06/2025 08:30", title="Updated Title AB12 CDE")
+        meta_path = self.output_dir / f"{ref}_metadata.json"
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["vehicle_registration"] = "AB12 CDE"
+        meta["suggested_youtube_description"] = "Updated description body."
+        meta_path.write_text(json.dumps(meta), encoding="utf-8")
+
+        state = {}
+        state[ref] = {
+            "video_id": "TEST_VID_001",
+            "title": "Old Title",
+            "publish_at": "2026-12-01T18:00:00Z",
+            "status": "uploaded",
+        }
+        record_short_upload(
+            state=state,
+            report_ref=ref,
+            video_id="TEST_SHORT_001",
+            title="Old Title",
+            publish_at="2026-12-02T18:00:00Z",
+            thumbnail_uploaded=False,
+        )
+        save_upload_state(self.state_file, state)
+
+        cfg = AppConfig(
+            output_dir=self.output_dir,
+            youtube=YouTubeSettings(
+                state_file=self.state_file,
+                default_tags=["cycling", "dashcam"],
+                description_footer="Footer text.",
+            ),
+            shorts=ShortsSettings(enabled=True, hashtags=["#shorts", "#cycling"]),
+        )
+
+        # Dry run calls nothing on service
+        dry_service = MagicMock()
+        dry = update_uploaded_metadata(cfg=cfg, service=dry_service, only_ref=ref, dry_run=True)
+        self.assertEqual([i["status"] for i in dry["items"]], ["dry_run", "dry_run"])
+        dry_service.videos.assert_not_called()
+
+        # Live update modifies both regular and Short, preserving categoryId
+        fake_service = MagicMock()
+        reg_snippet = {
+            "title": "Old Title",
+            "description": "Old description",
+            "tags": ["cycling"],
+            "categoryId": "2",
+            "defaultLanguage": "en-GB",
+        }
+        short_snippet = {
+            "title": "Old Title",
+            "description": "Old short description",
+            "tags": ["cycling"],
+            "categoryId": "2",
+        }
+        fake_service.videos.return_value.list.return_value.execute.side_effect = [
+            {"items": [{"id": "TEST_VID_001", "snippet": reg_snippet}]},
+            {"items": [{"id": "TEST_SHORT_001", "snippet": short_snippet}]},
+        ]
+        summary = update_uploaded_metadata(cfg=cfg, service=fake_service, only_ref=ref)
+        self.assertEqual(summary["updated"], 2)
+        self.assertEqual(summary["unchanged"], 0)
+        self.assertEqual(fake_service.videos.return_value.update.call_count, 2)
+
+        reg_update_body = fake_service.videos.return_value.update.call_args_list[0].kwargs["body"]
+        self.assertEqual(reg_update_body["id"], "TEST_VID_001")
+        self.assertEqual(reg_update_body["snippet"]["title"], "Updated Title AB12 CDE")
+        self.assertEqual(reg_update_body["snippet"]["categoryId"], "2")
+        self.assertEqual(reg_update_body["snippet"]["defaultLanguage"], "en-GB")
+        self.assertEqual(reg_update_body["snippet"]["tags"], ["cycling", "dashcam"])
+        self.assertIn("Recorded in June 2025.", reg_update_body["snippet"]["description"])
+
+        short_update_body = fake_service.videos.return_value.update.call_args_list[1].kwargs["body"]
+        self.assertEqual(short_update_body["id"], "TEST_SHORT_001")
+        self.assertEqual(short_update_body["snippet"]["tags"], ["cycling", "dashcam", "shorts"])
+        self.assertIn("Full video: https://youtu.be/TEST_VID_001", short_update_body["snippet"]["description"])
+
+        updated_state = load_upload_state(self.state_file)
+        self.assertEqual(updated_state[ref]["title"], "Updated Title AB12 CDE")
+        self.assertEqual(updated_state[ref]["short"]["title"], "Updated Title AB12 CDE")
+
+        # Re-running with matching snippets skips videos.update
+        fake_service.videos.return_value.update.reset_mock()
+        fake_service.videos.return_value.list.return_value.execute.side_effect = [
+            {"items": [{"id": "TEST_VID_001", "snippet": reg_update_body["snippet"]}]},
+            {"items": [{"id": "TEST_SHORT_001", "snippet": short_update_body["snippet"]}]},
+        ]
+        summary_noop = update_uploaded_metadata(cfg=cfg, service=fake_service, only_ref=ref)
+        self.assertEqual(summary_noop["updated"], 0)
+        self.assertEqual(summary_noop["unchanged"], 2)
+        fake_service.videos.return_value.update.assert_not_called()
+
+        # Respect include_regular=False / include_shorts=False
+        fake_service.videos.return_value.list.return_value.execute.side_effect = [
+            {"items": [{"id": "TEST_SHORT_001", "snippet": short_update_body["snippet"]}]},
+        ]
+        short_only = update_uploaded_metadata(
+            cfg=cfg, service=fake_service, only_ref=ref, include_regular=False, include_shorts=True
+        )
+        self.assertEqual(len(short_only["items"]), 1)
+        self.assertTrue(short_only["items"][0]["is_short"])
+
+        fake_service.videos.return_value.list.return_value.execute.side_effect = [
+            {"items": [{"id": "TEST_VID_001", "snippet": reg_update_body["snippet"]}]},
+        ]
+        reg_only = update_uploaded_metadata(
+            cfg=cfg, service=fake_service, only_ref=ref, include_regular=True, include_shorts=False
+        )
+        self.assertEqual(len(reg_only["items"]), 1)
+        self.assertFalse(reg_only["items"][0]["is_short"])
 
 
 if __name__ == "__main__":

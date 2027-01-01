@@ -222,6 +222,17 @@ def generate_plate_variations(vehicle_registration: str) -> List[str]:
     return ordered
 
 
+_MONTH_YEAR_RE = re.compile(
+    r"\b(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{4}\b",
+    re.IGNORECASE,
+)
+
+
+def _has_month_year(text: str) -> bool:
+    """Return True if text already contains a 'Month YYYY' date string."""
+    return bool(_MONTH_YEAR_RE.search(text or ""))
+
+
 def format_youtube_description(
     raw_desc: str,
     footer: str = "",
@@ -235,13 +246,8 @@ def format_youtube_description(
     """
     body = (raw_desc or "").strip()
     date_note = ""
-    if incident_dt is not None and incident_dt.year < 9999:
-        month_year = incident_dt.strftime("%B %Y")
-        if not (
-            re.search(rf"\b{re.escape(incident_dt.strftime('%B'))}\b", body, re.IGNORECASE)
-            and re.search(rf"\b{incident_dt.year}\b", body)
-        ):
-            date_note = f"Recorded in {month_year}."
+    if incident_dt is not None and incident_dt.year < 9999 and not _has_month_year(body):
+        date_note = f"Recorded in {incident_dt.strftime('%B %Y')}."
 
     plate_variants = generate_plate_variations(vehicle_registration)
     plate_note = f"Registration: {', '.join(plate_variants)}" if plate_variants else ""
@@ -289,13 +295,8 @@ def format_short_description(
     """
     body = (raw_desc or "").strip()
     date_note = ""
-    if incident_dt is not None and incident_dt.year < 9999:
-        month_year = incident_dt.strftime("%B %Y")
-        if not (
-            re.search(rf"\b{re.escape(incident_dt.strftime('%B'))}\b", body, re.IGNORECASE)
-            and re.search(rf"\b{incident_dt.year}\b", body)
-        ):
-            date_note = f"Recorded in {month_year}."
+    if incident_dt is not None and incident_dt.year < 9999 and not _has_month_year(body):
+        date_note = f"Recorded in {incident_dt.strftime('%B %Y')}."
 
     full_link = f"Full video: https://youtu.be/{regular_video_id}" if regular_video_id else ""
     plate_variants = generate_plate_variations(vehicle_registration)
@@ -848,6 +849,214 @@ def upload_queued_videos(
         "uploaded": uploaded_count,
         "shorts_uploaded": shorts_uploaded_count,
         "failed": failed_count,
+        "quota_stopped": quota_stopped,
+        "dry_run": dry_run,
+        "state_file": str(cfg.youtube.state_file),
+        "items": results,
+    }
+
+
+def update_uploaded_metadata(
+    cfg: AppConfig,
+    service: Any = None,
+    only_ref: Optional[str] = None,
+    include_regular: bool = True,
+    include_shorts: bool = True,
+    dry_run: bool = False,
+) -> Dict[str, Any]:
+    """
+    Update title, description, and tags of already-uploaded regular videos and/or
+    YouTube Shorts in-place via videos.list + videos.update (50 quota units per
+    changed video; unchanged snippets are skipped).
+    """
+    state = load_upload_state(cfg.youtube.state_file)
+    if only_ref:
+        target_refs = [only_ref] if only_ref in state else []
+    else:
+        target_refs = sorted(
+            ref for ref in state if (cfg.output_dir / f"{ref}_metadata.json").is_file()
+        )
+
+    results: List[Dict[str, Any]] = []
+    updated_count = 0
+    unchanged_count = 0
+    failed_count = 0
+    not_found_count = 0
+    quota_stopped = False
+
+    def _apply_snippet_update(
+        ref: str,
+        entry_dict: Dict[str, Any],
+        video_id: str,
+        is_short: bool,
+        target_title: str,
+        target_desc: str,
+        target_tags: List[str],
+    ) -> bool:
+        nonlocal updated_count, unchanged_count, failed_count, not_found_count, quota_stopped
+        if dry_run:
+            results.append({
+                "report_ref": ref,
+                "video_id": video_id,
+                "is_short": is_short,
+                "title": target_title,
+                "status": "dry_run",
+            })
+            return True
+
+        try:
+            resp = service.videos().list(part="snippet", id=video_id).execute()
+            items = resp.get("items") or []
+            if not items:
+                not_found_count += 1
+                results.append({
+                    "report_ref": ref,
+                    "video_id": video_id,
+                    "is_short": is_short,
+                    "title": target_title,
+                    "status": "not_found",
+                })
+                return True
+
+            snippet = dict(items[0].get("snippet") or {})
+            current_tags = list(snippet.get("tags") or [])
+            if (
+                snippet.get("title") == target_title
+                and snippet.get("description") == target_desc
+                and current_tags == target_tags
+            ):
+                unchanged_count += 1
+                results.append({
+                    "report_ref": ref,
+                    "video_id": video_id,
+                    "is_short": is_short,
+                    "title": target_title,
+                    "status": "unchanged",
+                })
+                return True
+
+            snippet["title"] = target_title
+            snippet["description"] = target_desc
+            snippet["tags"] = target_tags
+            service.videos().update(
+                part="snippet",
+                body={"id": video_id, "snippet": snippet},
+            ).execute()
+
+            entry_dict["title"] = target_title
+            save_upload_state(cfg.youtube.state_file, state)
+            updated_count += 1
+            results.append({
+                "report_ref": ref,
+                "video_id": video_id,
+                "is_short": is_short,
+                "title": target_title,
+                "status": "updated",
+            })
+            return True
+        except Exception as exc:
+            if _is_quota_error(exc):
+                logger.error("Stopping metadata updates due to quota error: %s", exc)
+                quota_stopped = True
+                return False
+            logger.exception(
+                "Failed updating metadata for %s (%s, short=%s): %s",
+                ref,
+                video_id,
+                is_short,
+                exc,
+            )
+            failed_count += 1
+            results.append({
+                "report_ref": ref,
+                "video_id": video_id,
+                "is_short": is_short,
+                "title": target_title,
+                "status": "failed",
+                "error": str(exc),
+            })
+            return True
+
+    for ref in target_refs:
+        if quota_stopped:
+            break
+        entry = state.get(ref)
+        if not isinstance(entry, dict):
+            continue
+        meta_path = cfg.output_dir / f"{ref}_metadata.json"
+        if not meta_path.is_file():
+            logger.warning("Skipping %s: missing metadata file %s", ref, meta_path.name)
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.warning("Skipping %s: failed to parse %s (%s)", ref, meta_path.name, exc)
+            failed_count += 1
+            results.append({
+                "report_ref": ref,
+                "is_short": False,
+                "status": "failed",
+                "error": str(exc),
+            })
+            continue
+
+        incident_dt = parse_incident_datetime(meta)
+        target_title = format_youtube_title(
+            meta.get("suggested_youtube_title", ""),
+            ref,
+            incident_dt=incident_dt,
+        )
+        regular_video_id = entry.get("video_id")
+
+        if include_regular and regular_video_id:
+            reg_desc = format_youtube_description(
+                meta.get("suggested_youtube_description", ""),
+                cfg.youtube.description_footer,
+                incident_dt=incident_dt,
+                vehicle_registration=meta.get("vehicle_registration", ""),
+            )
+            reg_tags = list(cfg.youtube.default_tags)
+            if not _apply_snippet_update(
+                ref=ref,
+                entry_dict=entry,
+                video_id=regular_video_id,
+                is_short=False,
+                target_title=target_title,
+                target_desc=reg_desc,
+                target_tags=reg_tags,
+            ):
+                break
+
+        short_entry = entry.get("short")
+        short_video_id = short_entry.get("video_id") if isinstance(short_entry, dict) else None
+        if include_shorts and short_video_id and not quota_stopped:
+            short_desc = format_short_description(
+                raw_desc=meta.get("suggested_youtube_description", ""),
+                footer=cfg.youtube.description_footer,
+                incident_dt=incident_dt,
+                vehicle_registration=meta.get("vehicle_registration", ""),
+                regular_video_id=regular_video_id,
+                hashtags=cfg.shorts.hashtags,
+            )
+            short_tags = list(cfg.youtube.default_tags)
+            if not any(t.lower() == "shorts" for t in short_tags):
+                short_tags.append("shorts")
+            if not _apply_snippet_update(
+                ref=ref,
+                entry_dict=short_entry,
+                video_id=short_video_id,
+                is_short=True,
+                target_title=target_title,
+                target_desc=short_desc,
+                target_tags=short_tags,
+            ):
+                break
+
+    return {
+        "updated": updated_count,
+        "unchanged": unchanged_count,
+        "failed": failed_count,
+        "not_found": not_found_count,
         "quota_stopped": quota_stopped,
         "dry_run": dry_run,
         "state_file": str(cfg.youtube.state_file),
